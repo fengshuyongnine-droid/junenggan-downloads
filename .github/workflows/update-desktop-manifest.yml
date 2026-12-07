@@ -1,0 +1,88 @@
+name: 更新桌面端版本清单
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: junenggan-update-manifest
+  cancel-in-progress: false
+
+jobs:
+  manifest:
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: 同步最新正式版的版本号与更新说明
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          cd "$work"
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json
+
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            if [[ "$(jq -r '.release.id' "$GITHUB_EVENT_PATH")" != "$(jq -r '.id' release.json)" ]]; then
+              echo "Release event was for an older version."
+              exit 0
+            fi
+          fi
+
+          tag="$(jq -r '.tag_name' release.json)"
+          if [[ ! "$tag" =~ ^v?(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]; then
+            echo "Stable releases must use a three-part numeric tag."
+            exit 1
+          fi
+
+          asset=junenggan-update.json
+          if jq -e --arg name "$asset" 'any(.assets[]; .name == $name and .state == "uploaded")' release.json >/dev/null; then
+            mkdir previous
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "$asset" --output "previous/$asset"
+          fi
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          release = json.loads(Path("release.json").read_text(encoding="utf-8"))
+          version = release["tag_name"].removeprefix("v")
+          notes = (release["body"] or "").strip() or f"剧能干 {version} 已发布。"
+          notes = notes.encode("utf-16-le")[:32000].decode("utf-16-le", errors="ignore")
+          manifest = {
+              "schemaVersion": 1,
+              "product": "junenggan",
+              "version": version,
+              "notes": notes,
+              "detailsUrl": release["html_url"],
+          }
+          previous = Path("previous/junenggan-update.json")
+          if previous.exists():
+              before = json.loads(previous.read_text(encoding="utf-8-sig"))
+              if before.get("version") != version or before.get("product") != "junenggan":
+                  raise ValueError("Existing manifest does not match this release")
+              if "windows" in before:
+                  manifest["windows"] = before["windows"]
+              if before == manifest:
+                  print(f"Update manifest for {version} is already current.")
+                  raise SystemExit(0)
+          Path("junenggan-update.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
+
+          if [[ -f "$asset" ]]; then
+            if ! gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --clobber; then
+              if [[ -f "previous/$asset" ]]; then
+                gh release upload "$tag" "previous/$asset" --repo "$GITHUB_REPOSITORY" || true
+              fi
+              exit 1
+            fi
+            echo "Published the update manifest for $tag."
+          fi
